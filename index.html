@@ -243,6 +243,7 @@ function validBrand(b){
 function quality(p){
  const t=String(p.raw||'').trim(),words=t.match(/[a-z]+/gi)||[]
  if(p.failed||p.confidence!==null&&(!(p.confidence>=85)||p.weak>0.18))return false
+ if(p.confidence===null&&t.length<40)return /[a-z]{2}/i.test(t)&&!/[\uFFFD\x00-\x08]/.test(t)
  if(t.length<40||words.length<6||/[\uFFFD\x00-\x08]/.test(t))return false
  const letters=words.join('').length
  if(letters<t.length*.39||words.filter(w=>w.length===1).length>words.length*.27)return false
@@ -285,13 +286,13 @@ function draftGate(){
 function renderDraft(){
  const p=sheets[currentSheet]
  main.innerHTML='<section class="title stack panel pad">'+btn('Library',"go('Library')",'arrow-left','plain')+
- '<h1>'+(p?'Review leaflet':'Upload leaflet')+'</h1><p>English OCR · Files stay on this device until you publish. Only share manufacturer leaflets without patient information.</p>'+
+ '<h1>'+(p?'Review leaflet':'Upload leaflet')+'</h1><p>Direct PDF text · English OCR for scans and photos · Files stay on this device until you publish. Only share manufacturer leaflets without patient information.</p>'+
  '<div class="flex wrap">'+picker(p?'Add pages':'Choose files')+picker('Camera','add',true)+'</div><small>PDF, JPEG, PNG or WebP · 10 MiB per stored file after PDF compression</small><div role="status" id="progress"></div>'+
  (p?'<div class="flex wrap">'+sheets.map((s,i)=>btn((quality(s)?'':'⚠ ')+(i+1),'currentSheet='+i+';renderDraft()','',i===currentSheet?'active':'')).join('')+'</div>'+
  '<div class="flex wrap">'+picker('Replace page','replace')+picker('Retake','replace',true)+btn('Remove','removeSheet()','trash-2')+(currentSheet?btn('Earlier','moveSheet(-1)'):'')+(currentSheet<sheets.length-1?btn('Later','moveSheet(1)'):'')+'</div>'+
  (!quality(p)?'<div class="warning">Unclear image detected. Please retake or replace this page.</div>':'')+
  '<div class="split"><div><small>'+esc(p.input.name)+' · Page '+p.n+'</small><div class="viewer"><canvas id="preview" style="width:100%"></canvas></div></div>'+
- '<div><label>Extracted text · '+(p.confidence===null?'PDF':p.confidence+'% OCR confidence')+'<textarea rows="13" oninput="sheets[currentSheet].text=this.value;updateFields();refreshInputs()">'+esc(p.text)+'</textarea></label>'+
+ '<div><label>Extracted text · '+(p.confidence===null?'Direct PDF text':p.confidence+'% OCR confidence')+'<textarea rows="13" oninput="sheets[currentSheet].text=this.value;updateFields();refreshInputs()">'+esc(p.text)+'</textarea></label>'+
  '<details><summary>Manual table</summary><label>Table · separate columns with tabs<textarea rows="4" oninput="sheets[currentSheet].table=this.value.split(\'\\n\').filter(Boolean).map(r=>r.split(\'\\t\'))">'+esc(p.table.map(r=>r.join('\t')).join('\n'))+'</textarea></label></details></div></div>'+
  '<h2>Product information</h2><div class="grid">'+L.slice(0,5).map(inputField).join('')+'</div><details><summary>Other extracted fields</summary><div class="grid">'+L.slice(5).map((k,i)=>inputField(k,i+5)).join('')+'</div></details>'+
  '<p id="block" role="status"></p><label><input id="approval" type="checkbox" onchange="draftGate()"> I checked all pages, numbers and the brand. I agree to publish the files and text publicly as Not reviewed.</label>'+
@@ -614,7 +615,7 @@ function paragraph(b,t){
 }
 function sourceLabel(i){
  const p=draft.pages[i]
- return (draft.files.length>1?'File '+(Number(p?.file)+1)+' · ':'')+'Page '+(Number(p?.n)||i+1)
+ return (draft.files.length>1?'File '+(Number(p?.file)+1)+' · ':'')+'Page '+(Number(p?.n)||i+1)+(p?.confidence===null?' · PDF text':p?.confidence!=null?' · OCR':'')
 }
 function renderSections(){
  const root=$('#sections')
@@ -854,16 +855,23 @@ async function extractFile(file,index){
   if(pdf.numPages>100)throw Error('Split PDFs longer than 100 pages.')
   for(let n=1;n<=pdf.numPages;n++){
    progress('Reading PDF page '+n+' / '+pdf.numPages)
-   const p=await pdf.getPage(n),items=(await p.getTextContent()).items
-   const text=items.map(x=>x.str+(x.hasEOL?'\n':' ')).join('')
+   const p=await pdf.getPage(n)
+   let text=''
+   try{
+    // PDF.js already supplies whitespace within and between text runs.
+    const {items}=await p.getTextContent()
+    text=items.filter(x=>typeof x.str==='string').map(x=>x.str+(x.hasEOL?'\n':'')).join('')
+   }catch{progress('PDF text unavailable on page '+n)}
    let result={text,confidence:null}
-   if(text.trim().length<50){
+   const footer=/^\s*(?:page\s*)?\d+(?:\s*(?:of|\/)\s*\d+)?\s*$/i.test(text)
+   if(!/[\p{L}\p{N}]/u.test(text)||footer||/[\uFFFD\x00-\x08]/.test(text)){
+    progress('English OCR · page '+n+' / '+pdf.numPages)
     const v=p.getViewport({scale:1}),viewport=p.getViewport({scale:Math.min(3,2600/Math.max(v.width,v.height))}),canvas=document.createElement('canvas')
     canvas.width=viewport.width;canvas.height=viewport.height
     await p.render({canvasContext:canvas.getContext('2d'),viewport}).promise
     try{result=await readPage(canvas)}catch{result={text:'',failed:true,confidence:0}}
    }
-   pages.push({...result,file:index,n})
+   pages.push({...result,file:index,n});p.cleanup()
   }
   await pdf.destroy()
  }else{
@@ -896,7 +904,7 @@ function renderRecord(editing){
  return editing?'<label>'+k+'<textarea id="field'+i+'" dir="auto">'+esc(f.value)+'</textarea><small>Evidence page</small><input id="source'+i+'" type="number" min="1" max="'+draft.pages.length+'" value="'+(Number(f.page??0)+1)+'"></label>':'<button class="field" onclick="jump('+i+')"><small>'+k+'</small>'+esc(f.value||'Not specified')+'<small>'+esc(f.quote||'')+'</small></button>'
  }).join('')+'</div>'+
  (editing?'<label>Preservative status<select id="pf">'+['Unverified PF','PF','Non-PF'].map(x=>'<option '+(x===d.pf?'selected':'')+'>'+x+'</option>').join('')+'</select></label><label>Evidence<textarea id="reason">'+esc(draft.reason)+'</textarea></label>':'<p>'+esc(d.version===1?'Formulation requires review':draft.reason||'Formulation requires review')+'</p>')+
- evidencePanel(d)+'<small>PF status does not establish intrathecal suitability.</small><h2>Full OCR text</h2>'+
+ evidencePanel(d)+'<small>PF status does not establish intrathecal suitability.</small><h2>Full leaflet text</h2>'+
  draft.pages.map((p,i)=>'<article class="stack" id="page'+i+'"><h3>Page '+(i+1)+' · Source page '+Number(p.n)+'</h3>'+
  (!quality(p)?'<p class="warning">Unclear image detected. Please retake or replace this page.</p>':'')+
  (editing?'<textarea id="text'+i+'" rows="12" dir="auto">'+esc(p.text)+'</textarea><details><summary>Table data</summary><label>Table · separate columns with tabs<textarea id="table'+i+'" rows="6">'+esc(p.table.map(row=>row.join('\t')).join('\n'))+'</textarea></label></details>':'<pre dir="auto">'+esc(p.text)+'</pre><div class="scroll"><table>'+p.table.map(row=>'<tr>'+row.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</table></div>')+
