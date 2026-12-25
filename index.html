@@ -275,12 +275,45 @@ function changeField(i,value){
  fields[k]={value,page:currentSheet,quote:''}
  draftGate()
 }
+// Compare the original extraction, independently of filenames, compression and user edits.
+// Keep case, digits, signs and punctuation: even a small dose change matters.
+const contentCache=new WeakMap()
+function leafletText(pages){
+ return pages.map(p=>typeof p.raw==='string'&&p.raw.trim()?p.raw:p.text).join(' ')
+  .normalize('NFC').replace(/[\u00ad\u200b\ufeff]/g,'').replace(/\s+/gu,' ').trim()
+}
+function duplicateOf(pages){
+ const text=leafletText(pages)
+ if(!text)return
+ for(const d of docs.values()){
+  if(!contentCache.has(d))contentCache.set(d,leafletText(d.data.pages))
+  if(contentCache.get(d)===text)return d
+ }
+}
+function openExisting(id){
+ if(!processing&&leaveDraft())details(id)
+}
+function repeatedInput(pages){
+ const groups=new Map(),seen=new Set()
+ for(const p of pages){
+  if(!groups.has(p.input))groups.set(p.input,[])
+  groups.get(p.input).push(p)
+ }
+ for(const group of groups.values()){
+  const text=leafletText(group)
+  if(text&&seen.has(text))return true
+  seen.add(text)
+ }
+ return false
+}
 function draftGate(){
  if(!$('#publish'))return
  const b=fields[L[1]]?.value
  const bad=sheets.flatMap((p,i)=>quality(p)?[]:[i+1])
- const reason=bad.length?'Replace or remove unclear pages: '+bad.join(', '):!validBrand(b)?'Enter the brand printed on the leaflet.':!$('#approval').checked?'Check the original pages and confirm below.':''
+ const match=duplicateOf(sheets)
+ const reason=match?'This leaflet is already in the library. No duplicate will be uploaded.':repeatedInput(sheets)?'Two files contain the same text. Remove the duplicate before publishing.':bad.length?'Replace or remove unclear pages: '+bad.join(', '):!validBrand(b)?'Enter the brand printed on the leaflet.':!$('#approval').checked?'Check the original pages and confirm below.':''
  $('#block').textContent=reason
+ if(match)$('#block').insertAdjacentHTML('beforeend',' '+btn('View existing leaflet','openExisting('+match.id+')','arrow-right','plain'))
  $('#publish').disabled=!!reason||processing
 }
 function renderDraft(){
@@ -359,6 +392,7 @@ async function start(files,mode='add'){
   }
  }finally{
   processing=false;main.inert=false;revise(old);progress(messages.join(' · '))
+  if(duplicateOf(sheets))toast('Already in the library · No upload needed')
  }
 }
 async function pdfCopy(file,group){
@@ -409,6 +443,8 @@ async function publishDraft(){
  processing=true;main.inert=true
  let sent=false
  try{
+  if(!librarySynced)throw Error('Wait for the library to sync, then try again.')
+  if(duplicateOf(sheets)||repeatedInput(sheets))throw Error('Duplicate leaflet detected. Nothing uploaded.')
   const brand=fields[L[1]].value.trim(),files=[],hashes=[],pages=[]
   fields[L[1]].value=brand
   for(const f of new Set(sheets.map(p=>p.input))){
@@ -424,20 +460,26 @@ async function publishDraft(){
    pages.push({...p,file,n:1+pages.filter(x=>x.file===file).length})
   }
   if(new Set(hashes).size!==files.length)throw Error('Remove duplicate files.')
-  const key=await digest(bytes(hashes.join(','))),ref=db.collection('leaflets').doc(key)
-  if((await ref.get()).exists)throw Error('Already in the library.')
+  const fileKey=await digest(bytes(hashes.join(',')))
+  const key=await digest(bytes('leaflet-text-v1:'+leafletText(pages))),ref=db.collection('leaflets').doc(key)
+  if((await ref.get({source:'server'})).exists||(await db.collection('leaflets').doc(fileKey).get({source:'server'})).exists)throw Error('Already in the library.')
   const originalKey=await digest(bytes((await Promise.all(inputs.map(async f=>digest(await f.arrayBuffer())))).join(',')))
-  if(originalKey!==key&&inputs.every(f=>sheets.filter(p=>p.input===f).length===sheets.find(p=>p.input===f).count)&&(await db.collection('leaflets').doc(originalKey).get()).exists)throw Error('This original was already filed before compression.')
+  if(originalKey!==fileKey&&inputs.every(f=>sheets.filter(p=>p.input===f).length===sheets.find(p=>p.input===f).count)&&(await db.collection('leaflets').doc(originalKey).get()).exists)throw Error('This original was already filed before compression.')
   const data={fields,pages,files:files.map((f,i)=>({name:f.name,id:'X'.repeat(120),key:'X'.repeat(80),optimized:f!==inputs[i]}))}
   if(bytes(JSON.stringify(data)).length>3800000)throw Error('Split this document into smaller sections.')
   await pack(data)
+  if(duplicateOf(sheets))throw Error("Already in the library.")
   await requireDrive()
   for(const [i,f] of files.entries()){
    progress('Saving to '+brand+' · '+(i+1)+' / '+files.length)
    sent=true
    Object.assign(data.files[i],await uploadDrive(f,hashes[i],brand,key))
   }
-  await ref.set({payload:await pack(data),reviewed:false,pf:'Unverified PF',created:stamp(),modified:stamp(),version:1})
+  const payload=await pack(data)
+  await db.runTransaction(async tx=>{
+   if((await tx.get(ref)).exists)throw Error('Already in the library.')
+   tx.set(ref,{payload,reviewed:false,pf:'Unverified PF',created:stamp(),modified:stamp(),version:1})
+  })
   docs.set(key,await decode(await ref.get()));await refresh()
   clearDraft();details(ids.get(key));toast('Published · Not reviewed')
  }catch(e){progress(e.message+(sent?' Some files may already be on Drive. Retry the same draft.':''))}
@@ -773,7 +815,7 @@ function rawViewer(){
 function rawPage(i){$('#originalText').textContent=draft.pages[i].raw||draft.pages[i].text}
 
 </script><script>
-let db,auth,manager=false,processing=false,expressions,worker,pdfjs,ready=false
+let librarySynced=false,db,auth,manager=false,processing=false,expressions,worker,pdfjs,ready=false
 const docs=new Map(),ids=new Map()
 const bytes=s=>new TextEncoder().encode(s)
 async function digest(b){return [...new Uint8Array(await crypto.subtle.digest('SHA-256',b))].map(x=>x.toString(16).padStart(2,'0')).join('')}
@@ -851,6 +893,8 @@ async function boot(){
     else try{docs.set(c.doc.id,await decode(c.doc))}catch{toast('A malformed leaflet could not be displayed.')}
    }
    await refresh()
+   librarySynced=!snap.metadata.fromCache
+   if($('#publish'))draftGate()
    if(view==='Library')draw()
    if(view==='Activity')activity()
   }).catch(e=>toast(e.message))
