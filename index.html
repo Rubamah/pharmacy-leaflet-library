@@ -230,7 +230,7 @@ async function boot(){
 async function access(){
  if(!auth)return toast('Configure Firebase first.')
  if(manager&&ready){await auth.signOut();location.reload();return}
- modal('<h2>'+(ready?'Manager Access':'Set manager password')+'</h2><form class="stack"><label>'+(ready?'Password':'One-time password from Firebase')+'<input type="password" name="password" required autocomplete="current-password"></label>'+(!ready?'<label>New password<input type="password" name="next" required minlength="14" autocomplete="new-password"></label><label>Confirm password<input type="password" name="again" required autocomplete="new-password"></label>':'')+'<p role="alert"></p><button class="primary">Continue</button></form>'+btn('Browse as visitor','dlg.close()'))
+ modal('<h2>'+(ready?'Manager Access':'Set manager password')+'</h2><form class="stack"><label>'+(ready?'Password':'One-time password from Firebase')+'<input type="password" name="password" required autocomplete="current-password"></label>'+(!ready?'<label>New password (6+ characters)<input type="password" name="next" required minlength="6" autocomplete="new-password"></label><label>Confirm password<input type="password" name="again" required minlength="6" autocomplete="new-password"></label>':'')+'<p role="alert"></p><button class="primary">Continue</button></form>'+btn('Browse as visitor','dlg.close()'))
  dlg.querySelector('form').onsubmit=async e=>{
   e.preventDefault();const form=e.target,f=Object.fromEntries(new FormData(form))
   try{
