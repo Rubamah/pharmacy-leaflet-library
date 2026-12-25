@@ -517,7 +517,7 @@ function parseLeaflet(data){
  for(const page of lines)for(const text of new Set([...page.slice(0,2),...page.slice(-1)])){
   if(text.length>=15)headers.set(text,(headers.get(text)||0)+1)
  }
- let current,subtitle='',part,context='',pending=''
+ let annex='',patientIndex=false,current,subtitle='',part,context='',pending=''
  function section(num,title){current={num,title,blocks:[]};sections.push(current);context=pending='';subtitle='';part=null}
  function add(i,body,rows){
   if(!current)section('','Leaflet text')
@@ -525,7 +525,7 @@ function parseLeaflet(data){
  }
  for(const [i,page] of lines.entries()){
   const p=data.pages[i]
-  if(i&&p.file!==data.pages[i-1].file){current=null;subtitle=''}
+  if(i&&p.file!==data.pages[i-1].file){current=null;subtitle='';annex='';patientIndex=false}
   part=null
   const auto=p.text.split('\n').map(x=>x.trim().split(/\t+| {3,}/)).filter(a=>a.length>=2)
   const manual=p.table.length&&JSON.stringify(p.table)!==JSON.stringify(auto)&&
@@ -534,6 +534,46 @@ function parseLeaflet(data){
   for(let j=0;j<page.length;j++){
    const src=page[j],line=compactText(src)
    if(!line){part=null;continue}
+   // EMA annexes restart numbering. Keep packaging and patient headings local.
+   if(j<3&&/^ANNEX (I|II|III)$/i.test(line)){
+    annex=line.toUpperCase().split(' ')[1]
+    patientIndex=false
+    if(annex==='II')section('','Annex II · Authorisation conditions')
+    continue
+   }
+   if(annex&&j===0&&line===String(p.n||i+1))continue
+   if(annex==='I'&&/^SUMMARY OF PRODUCT CHARACTERISTICS$/i.test(line))continue
+   if(annex==='III'&&/^(LABELLING AND PACKAGE LEAFLET|A\. LABELLING)$/i.test(line))continue
+   if(annex==='III'||annex==='label'){
+    if(/^B\. PACKAGE LEAFLET$/i.test(line)){
+     annex='patient';section('','Patient leaflet');continue
+    }
+    if(/^PARTICULARS TO APPEAR ON THE OUTER PACKAGING/i.test(line)){
+     annex='label';section('','Outer packaging');continue
+    }
+    if(/^MINIMUM PARTICULARS TO APPEAR ON SMALL/i.test(line)){
+     annex='label';section('','Immediate packaging');continue
+    }
+    if(annex==='III'){annex='label';section('','Packaging information')}
+   }
+   if(annex==='patient'){
+    if(/^What is in this leaflet$/i.test(line)&&page.slice(j+1).filter(x=>/^1[.)]\s/.test(x)).length>=2){patientIndex=true;continue}
+    if(patientIndex&&/^1[.)]\s/.test(line)&&!subtitle){subtitle=line;continue}
+    if(patientIndex&&/^[2-6][.)]\s/.test(line))continue
+    patientIndex=false
+    if(/^The following information is intended for healthcare professionals/i.test(line)){
+     annex='professional';section('','Instructions for healthcare professionals');continue
+    }
+    if(/^[1-6][.)]\s/.test(line)){subtitle=line;part=null;continue}
+   }
+   if(annex==='II'||annex==='label'){
+    if(annex==='II'&&page.some(x=>/^ANNEX II$/i.test(x))&&lines[i+1]?.some(x=>/^A\. MANUFACTURER/.test(x))&&page.every(x=>!/[a-z]/.test(x)))continue
+    if((annex==='II'?/^[A-D]\. /:/^\d{1,2}\. /).test(line)){
+     if(j+1<page.length&&/^[A-Z ]{5,}$/.test(page[j+1])&&/\b(OF|THE|MEDICINAL|AND|UNUSED|PRODUCTS|OR|MARKETING)$/.test(line))subtitle=line+' '+page[++j]
+     else subtitle=line
+     part=null;continue
+    }
+   }
    if((j<2||j===page.length-1)&&headers.get(src)>=Math.max(3,lines.length*.6)){
     if(!known.has(src)){supplement.push({i,body:line});known.add(src)}continue
    }
@@ -542,7 +582,8 @@ function parseLeaflet(data){
    if(!i&&/^1\.3\.1 Summary of Product Characteristics/i.test(line)&&/^Table of Contents$/i.test(page[j+2])){
     supplement.push({i,body:line+' '+compactText(page[++j])});continue
    }
-   const h=readHeading(line)
+   let h=readHeading(line)
+   if(annex&&!(annex==='I'&&h&&(knownHeadings.has(readerKey(h.title))||/^\d+\.\s/.test(line))))h=null
    if(contents&&h)continue
    contents=false
    if(h){section(h.num,h.title);continue}
