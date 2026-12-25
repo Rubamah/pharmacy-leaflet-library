@@ -47,6 +47,7 @@
 .reader mark{background:#ffea99;color:#342e13;padding:0 1px;border-radius:2px}
 .reader .facts{margin-top:18px}
 @media(max-width:650px){.reader{margin:12px auto 25px}.reader .intro{margin:14px 0 3px}.intro h1,.intro p{font-size:24px}.reader summary{gap:9px;padding:15px 13px;font-size:15px}.reader .bodytext,.hit{padding:12px 14px 16px}.reader .subfold>summary{padding:12px 0}.reader .meta summary{font-size:14px}.reader .plain,.reader>.flex button{font-size:13px;padding:7px;gap:5px}.reader>.flex,.reader>.flex .flex{gap:4px}.shortcuts{gap:6px}.shortcuts button{padding:7px 10px}.reader>.flex .push:empty{display:none}.reader .secno{min-width:31px}.reader .passage td,.reader .passage th{padding:9px 6px}.reader .summaryline h2{font-size:17px}}
+.gridtools{margin:12px 0 6px}.passage .scroll{overflow-x:auto;max-width:100%}.passage table.preparation{min-width:650px;width:100%;table-layout:fixed}.passage .preparation :is(th,td){vertical-align:top;width:24%}.passage .preparation :is(th,td):first-child{position:sticky;left:0;width:17%;background:#eff8f7;font-weight:700}.passage .preparation :is(th,td):last-child{width:35%}.passage .preparation td:last-child{font-weight:700}
 </style></head><body><header></header><main></main><footer>This platform is intended to facilitate access to medication leaflets. Extracted information may contain OCR or interpretation errors. Pharmacists must verify all clinical information against the original manufacturer’s documentation before use.</footer><dialog></dialog><div id="toast" role="status"></div><script>
 /**
  * @license lucide v0.468.0 - ISC
@@ -554,6 +555,42 @@ function readHeading(s){
   return {num:m?.[1]||'',title:canonical||label}
  if(!m&&/^[A-Z][A-Z ,&/-]{6,80}$/.test(s)&&!subTitles.has(readerKey(s)))return {num:'',title:s}
 }
+// PDF text runs can put a wrapped withdrawal instruction on several lines.
+function preparationTable(page,start){
+ const title=compactText(page[start])
+ if(!/^(?:Table\s+\d+[.:]?\s+)?Preparation of .+ doses$/i.test(title))return
+ let k=start+1
+ const begins=/^\d+(?:[.,]\d+)?\s*(?:g|mg|mcg)\s+\d+\s+vials?\b/i
+ while(k<page.length&&k-start<28&&!begins.test(compactText(page[k])))k++
+ const head=compactText(page.slice(start+1,k).join(' ')).match(/^(.+? dose) (Number of .+? vials to be reconstituted) (Volume to withdraw from reconstituted vial\(s\)) (Total volume of .+)$/i)
+ if(!head)return
+ const rows=[head.slice(1)]
+ while(k<page.length&&begins.test(compactText(page[k]))){
+  let line=compactText(page[k++])
+  while(k<page.length&&!begins.test(compactText(page[k]))&&/^(?:from |and |\d+(?:[.,]\d+)?\s*mL(?: |$))/i.test(compactText(page[k]))&&!/mL\s+\d+(?:[.,]\d+)?\s*mL$/i.test(line)){
+   if(/\s\d+(?:[.,]\d+)?\s*mL$/i.test(line)&&/mL.+\d+(?:[.,]\d+)?\s*mL$/i.test(line))break
+   line+=' '+compactText(page[k++])
+  }
+  const row=line.match(/^(\d+(?:[.,]\d+)?\s*(?:g|mg|mcg)) (\d+\s+vials?) (\d+(?:[.,]\d+)?\s*mL(?: .+?)?) (\d+(?:[.,]\d+)?\s*mL)$/i)
+  if(!row)return
+  rows.push(row.slice(1))
+ }
+ if(rows.length>=3)return {title,rows,end:k-1}
+}
+async function copyGrid(button){
+ const table=button.parentElement.nextElementSibling.querySelector('table')
+ const text=Array.from(table.rows,r=>Array.from(r.cells,c=>c.textContent).join('\t')).join('\n')
+ try{
+  if(window.ClipboardItem&&navigator.clipboard.write){
+   await navigator.clipboard.write([new ClipboardItem({'text/html':new Blob([table.outerHTML],{type:'text/html'}),'text/plain':new Blob([text],{type:'text/plain'})})])
+  }else await navigator.clipboard.writeText(text)
+  toast('Table copied')
+ }catch{
+  const range=document.createRange();range.selectNode(table)
+  const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range)
+  toast('Table selected. Use Copy.')
+ }
+}
 function parseLeaflet(data){
  const sections=[],headers=new Map(),known=new Set(),supplement=[]
  const lines=data.pages.map(p=>p.text.split(/\r?\n/).map(x=>x.trim()))
@@ -643,6 +680,11 @@ function parseLeaflet(data){
     }
     subtitle=[context,pending].filter(Boolean).join(' · ');part=null;continue
    }
+   const grid=preparationTable(page,j)
+   if(grid){
+    add(i,[grid.title,...grid.rows.flat()].join(' '),grid.rows)
+    part.header=true;part.caption=grid.title;part=null;j=grid.end;continue
+   }
    // Only pair two ranges when both source column headings and every row are explicit.
    if(/^Creatinine clearance$/i.test(line)&&/^\(mL\/min\)$/i.test(page[j+1])&&/^Daily dose$/i.test(page[j+2])){
     const rows=[[line+' '+page[j+1],page[j+2]]]
@@ -689,7 +731,7 @@ function marked(s,t){
  return value.split(new RegExp('('+needle+')','gi')).map((x,i)=>i%2?'<mark>'+esc(x)+'</mark>':esc(x)).join('')
 }
 function readableTable(b,t){
- return '<div class="scroll"><table>'+b.rows.map((row,i)=>{
+ return '<div class="flex wrap gridtools"><strong>'+marked(b.caption||'',t)+'</strong><button class="plain push" onclick="copyGrid(this)">Copy table</button></div><div class="scroll" tabindex="0"><table'+(b.caption?' class="preparation"':'')+'>'+b.rows.map((row,i)=>{
   const tag=b.header&&!i?'th':'td'
   return '<tr>'+row.map(c=>'<'+tag+'>'+marked(c,t)+'</'+tag+'>').join('')+'</tr>'
  }).join('')+'</table></div>'
