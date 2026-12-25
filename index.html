@@ -311,7 +311,7 @@ function draftGate(){
  const b=fields[L[1]]?.value
  const bad=sheets.flatMap((p,i)=>quality(p)?[]:[i+1])
  const match=duplicateOf(sheets)
- const reason=match?'This leaflet is already in the library. No duplicate will be uploaded.':repeatedInput(sheets)?'Two files contain the same text. Remove the duplicate before publishing.':bad.length?'Replace or remove unclear pages: '+bad.join(', '):!validBrand(b)?'Enter the brand printed on the leaflet.':!$('#approval').checked?'Check the original pages and confirm below.':''
+ const reason=match?'This leaflet is already in the library. No duplicate will be uploaded.':repeatedInput(sheets)?'Two files contain the same text. Remove the duplicate before publishing.':bad.length?'Replace or remove unclear pages: '+bad.join(', '):!validGeneric(fields[L[0]]?.value)?'Enter the generic name from the leaflet.':!validBrand(b)?'Enter the brand printed on the leaflet.':!$('#approval').checked?'Check the original pages and confirm below.':''
  $('#block').textContent=reason
  if(match)$('#block').insertAdjacentHTML('beforeend',' '+btn('View existing leaflet','openExisting('+match.id+')','arrow-right','plain'))
  $('#publish').disabled=!!reason||processing
@@ -328,12 +328,12 @@ function renderDraft(){
  '<div><label>Extracted text · '+(p.confidence===null?'Direct PDF text':p.confidence+'% OCR confidence')+'<textarea rows="13" oninput="sheets[currentSheet].text=this.value;updateFields();refreshInputs()">'+esc(p.text)+'</textarea></label>'+
  '<details><summary>Manual table</summary><label>Table · separate columns with tabs<textarea rows="4" oninput="sheets[currentSheet].table=this.value.split(\'\\n\').filter(Boolean).map(r=>r.split(\'\\t\'))">'+esc(p.table.map(r=>r.join('\t')).join('\n'))+'</textarea></label></details></div></div>'+
  '<h2>Product information</h2><div class="grid">'+L.slice(0,5).map(inputField).join('')+'</div><details><summary>Other extracted fields</summary><div class="grid">'+L.slice(5).map((k,i)=>inputField(k,i+5)).join('')+'</div></details>'+
- '<p id="block" role="status"></p><label><input id="approval" type="checkbox" onchange="draftGate()"> I checked all pages, numbers and the brand. I agree to publish the files and text publicly as Not reviewed.</label>'+
+ '<p id="block" role="status"></p><label><input id="approval" type="checkbox" onchange="draftGate()"> I checked all pages, numbers, generic name and brand. I agree to publish the files and text publicly as Not reviewed.</label>'+
  '<div class="flex wrap">'+btn('Discard draft',"go('Library')")+'<button id="publish" class="primary" disabled onclick="publishDraft()">Publish leaflet</button></div>':'')+'</section>'
  icons();if(p){draftGate();preview(p)}
 }
 function inputField(k,i){
- return '<label>'+esc(k)+(i===1?' *':'')+'<textarea id="input'+i+'" rows="'+(i<5?1:3)+'" oninput="changeField('+i+',this.value)" '+(i===1?'required maxlength="100"':'')+'>'+esc(fields[k]?.value)+'</textarea></label>'
+ return '<label>'+esc(k)+(i<2?' *':'')+'<textarea id="input'+i+'" rows="'+(i<5?1:3)+'" oninput="changeField('+i+',this.value)" '+(i===1?'required maxlength="100"':i===0?'required maxlength="180"':'')+'>'+esc(fields[k]?.value)+'</textarea></label>'
 }
 function refreshInputs(){L.forEach((k,i)=>$('#input'+i).value=fields[k]?.value||'');draftGate()}
 async function preview(p){
@@ -439,13 +439,14 @@ async function uploadDrive(file,hash,brand,record){
  return {id:result.id,key:result.key||''}
 }
 async function publishDraft(){
- if(processing||!sheets.length||sheets.some(p=>!quality(p))||!validBrand(fields[L[1]]?.value)||!$('#approval').checked)return
+ if(processing||!sheets.length||sheets.some(p=>!quality(p))||!validGeneric(fields[L[0]]?.value)||!validBrand(fields[L[1]]?.value)||!$('#approval').checked)return
  processing=true;main.inert=true
  let sent=false
  try{
   if(!librarySynced)throw Error('Wait for the library to sync, then try again.')
   if(duplicateOf(sheets)||repeatedInput(sheets))throw Error('Duplicate leaflet detected. Nothing uploaded.')
   const brand=fields[L[1]].value.trim(),files=[],hashes=[],pages=[]
+  fields[L[0]].value=fields[L[0]].value.trim()
   fields[L[1]].value=brand
   for(const f of new Set(sheets.map(p=>p.input))){
    const group=sheets.filter(p=>p.input===f)
@@ -916,6 +917,34 @@ async function access(){
   }catch(err){form.querySelector('p').textContent=err.message}
  }
 }
+function validGeneric(value){
+ const s=(value||'').trim()
+ return s.length<=180&&/[\p{L}]{2}/u.test(s)&&!/[\x00-\x1f]/.test(s)&&
+ !/^(?:unknown|none|null|undefined|n[. /-]?a\.?|not (?:specified|available|found|known|applicable)|unidentified(?: leaflet)?|unverified|generic(?: name)?|tbd|no generic|غير معروف)[ .]*$/i.test(s)
+}
+function genericFrom(pages){
+ const names=new Map()
+ const dose=String.raw`\d+(?:[.,]\d+)?\s*(?:million\s+)?(?:international units?|i\.?u\.?|units?|micrograms?|milligrams?|grams?|mg|mcg|µg|g)\s+(?:of\s+)?`
+ const equivalent=new RegExp('\\bequivalent to '+dose+'(.+)$','i')
+ const measured=new RegExp('^each (?:vial|tablet|capsule|ampoule|sachet|ml|millilitre) contains '+dose+'(.+)$','i')
+ let composition=false
+ for(const [page,p] of pages.entries()){
+  for(const quote of p.text.split(/\r?\n/)){
+   const line=compactText(quote)
+   if(/^(?:2)?qualitativeandquantitativecomposition$/.test(readerKey(line))){composition=true;continue}
+   if(/^(?:3)?pharmaceuticalform$/.test(readerKey(line))||/^excipients?\b/i.test(line))composition=false
+   const explicit=line.match(/^(?:[-•]\s*)?(?:the )?active (?:substance|ingredient)\s*(?:is\s+|[:：]\s*)(.+)$/i)
+   if(!explicit&&!(composition&&/^each .+ contains /i.test(line)))continue
+   const m=line.match(equivalent)||explicit||line.match(measured)
+   if(!m)continue
+   const value=m[1].replace(/\.$/,'').trim()
+   if(!validGeneric(value)||!/^\p{L}[\p{L} -]{1,70}$/u.test(value)||/\b(and|or|as|with|of|per|contains|equivalent|the|excipient)\b/i.test(value))return
+   const key=value.toLowerCase()
+   if(!names.has(key))names.set(key,{value,page,quote})
+  }
+ }
+ if(names.size===1)return names.values().next().value
+}
 function parseFields(pages){
  const fields={}
  L.forEach((k,i)=>{
@@ -925,6 +954,7 @@ function parseFields(pages){
    if(m){fields[k]={value:m[2].trim(),page:j,quote:m[0]};break}
   }
  })
+ if(!validGeneric(fields[L[0]]?.value))fields[L[0]]=genericFrom(pages)
  return fields
 }
 async function readPage(canvas){
@@ -981,12 +1011,16 @@ function details(id){
 function renderRecord(editing){
  if(!editing)return displayReader()
  const d=active
+ if(!validGeneric(draft.fields[L[0]].value)){
+  const candidate=parseFields(draft.pages)[L[0]]
+  if(candidate)draft.fields[L[0]]=candidate
+ }
  const control=(name,fn)=>btn(name,fn)
  main.innerHTML='<div class="title stack">'+btn('Library',"go('Library')",'arrow-left','plain')+'<div class="flex wrap"><h1>'+esc(val(d,0)||'Unidentified leaflet')+'</h1>'+pfBadge(d)+status(d)+'</div><p>Uploaded '+esc(d.uploaded)+' · Last change '+esc(d.stamp)+'</p><div class="flex wrap">'+(manager?editing?control('Save corrections','persist("edit")')+control('Cancel','details(active.id)'):control('Edit','renderRecord(true)')+(!d.verified?control('Verify','persist("verify")'):'')+control('Delete','persist("delete")'):'')+'</div></div>'+
  '<section class="panel pad stack"><h2>Original leaflet</h2>'+draft.files.map(drive).join(' · ')+
  '<h2>Pharmaceutical information</h2><div class="grid">'+L.map((k,i)=>{
  const f=draft.fields[k]
- return editing?'<label>'+k+'<textarea id="field'+i+'" dir="auto">'+esc(f.value)+'</textarea><small>Evidence page</small><input id="source'+i+'" type="number" min="1" max="'+draft.pages.length+'" value="'+(Number(f.page??0)+1)+'"></label>':'<button class="field" onclick="jump('+i+')"><small>'+k+'</small>'+esc(f.value||'Not specified')+'<small>'+esc(f.quote||'')+'</small></button>'
+ return editing?'<label>'+k+(i<2?' *':'')+'<textarea id="field'+i+'" dir="auto">'+esc(f.value)+'</textarea><small>Evidence page</small><input id="source'+i+'" type="number" min="1" max="'+draft.pages.length+'" value="'+(Number(f.page??0)+1)+'"></label>':'<button class="field" onclick="jump('+i+')"><small>'+k+'</small>'+esc(f.value||'Not specified')+'<small>'+esc(f.quote||'')+'</small></button>'
  }).join('')+'</div>'+
  (editing?'<label>Preservative status<select id="pf">'+['Unverified PF','PF','Non-PF'].map(x=>'<option '+(x===d.pf?'selected':'')+'>'+x+'</option>').join('')+'</select></label><label>Evidence<textarea id="reason">'+esc(draft.reason)+'</textarea></label>':'<p>'+esc(d.version===1?'Formulation requires review':draft.reason||'Formulation requires review')+'</p>')+
  evidencePanel(d)+'<small>PF status does not establish intrathecal suitability.</small><h2>Full leaflet text</h2>'+
@@ -1023,11 +1057,13 @@ async function persist(action){
   }
   trashIds=[...new Set(d.data.files.map(f=>f.id))].filter(id=>!shared.has(id))
  }
+ if(action==='verify'&&!validGeneric(val(d,0)))return toast('Edit and save the generic name before verification.')
  if(action==='verify'&&d.data.pages.some(p=>!quality(p)))return toast('Replace unclear scans with a new upload before verification.')
  if(action==='verify'&&!confirm('I reviewed all clinical information, numbers, tables and evidence against the original.'))return
  if(action==='verify'&&(d.suggestion||d.version===1&&d.evidence.inferred))return toast('First edit and confirm the formulation evidence, then verify.')
  let pf=d.pf
  if(action==='edit'){
+  if(!validGeneric($('#field0').value))return toast('Generic name is required.')
   if(!validBrand($('#field1').value))return toast('Brand name is required.')
   for(const [i,k] of L.entries()){
    const f=draft.fields[k],page=Number($('#source'+i).value)-1
